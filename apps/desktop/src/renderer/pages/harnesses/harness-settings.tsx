@@ -80,7 +80,7 @@ export const runtimeIcons = {
 };
 
 const descriptions = {
-  pi: 'settings.harnessSettings.hhIncludesThisRuntimeSelect',
+  pi: 'settings.harnessSettings.usesInstalledPi',
   'claude-code': 'settings.harnessSettings.usesYourConfiguredClaudeCode',
   openclaw: 'settings.harnessSettings.startsADedicatedGatewayWith',
   opencode: 'settings.harnessSettings.startsADedicatedServiceWith',
@@ -783,6 +783,7 @@ export function HarnessSettingsPanel({
           const readyProfiles = configured.filter((profile) => profile.availability === 'ready');
           const ready = readyProfiles.length > 0;
           const isDsh = kind === 'dsh';
+          const isPi = kind === 'pi';
           const isClaudeCode = kind === 'claude-code';
           if (
             (isDsh || isClaudeCode) &&
@@ -884,7 +885,7 @@ export function HarnessSettingsPanel({
           const connectAction = showConnect && (
             <button
               className="channel-connect"
-              aria-label={`${isDsh || kind === 'opencode' ? installLabel : t('settings.harnessSettings.connect')} ${harnessLabels[kind]}`}
+              aria-label={`${isDsh || isPi || kind === 'opencode' ? installLabel : t('settings.harnessSettings.connect')} ${harnessLabels[kind]}`}
               disabled={!!progress || setupUnavailable}
               onClick={() => {
                 setSelectedKind(kind);
@@ -917,6 +918,19 @@ export function HarnessSettingsPanel({
             if (kind === 'codex') return codexDescription;
             if (incompatible)
               return t('settings.harnessSettings.opencodeVersionUnsupported', incompatible);
+            if (isPi) {
+              const runtime = harnessLabels.pi;
+              if (progress) return t('settings.harnessSettings.cliInstalling', { runtime });
+              if (!ready && installed === false) {
+                return t(
+                  localHarnesses?.canManage
+                    ? 'settings.harnessSettings.cliMissing'
+                    : 'settings.harnessSettings.cliNeedsAdmin',
+                  { runtime },
+                );
+              }
+              return t(descriptions.pi);
+            }
             if (kind !== 'dsh') return t(descriptions[kind]);
             const runtime = harnessLabels[kind];
             if (reconnecting) return t('desktop.chat.reconnecting');
@@ -1427,6 +1441,7 @@ export function HarnessSettingsPanel({
                       )}
                       {local &&
                         !isDsh &&
+                        !isPi &&
                         !isAntigravity &&
                         !isClaudeCode &&
                         !activity &&
