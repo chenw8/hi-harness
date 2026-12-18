@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { promisify } from 'node:util';
 import test from 'node:test';
 import { createServer } from 'node:http';
@@ -10,6 +11,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { distributionRoot } from '../../scripts/dev/distribution.mjs';
 import {
   createHarnessInstallations,
+  fetchArchive,
   probeHarness,
   probeHarnessVersion,
 } from '../../apps/runtime-service/dist/install/harness-tools.js';
@@ -1172,4 +1174,75 @@ test('stalled npm install times out, terminates subprocess, cleans staged files,
   assert.equal(attempts, 2);
   assert.equal(installed.version, '0.2.2-rc.5');
   assert.deepEqual(manager.installProgress('dsh'), { kind: 'dsh', state: 'succeeded' });
+});
+
+test('fetchArchive retries with a fresh file and reset progress after a partial transfer', async (t) => {
+  const dir = await temporary(t);
+  const archive = join(dir, 'payload.tar.gz');
+  const attemptFile = join(dir, 'curl-attempts.txt');
+  const validPayload = Buffer.from('valid-archive-payload-for-checksum-verification');
+  const expectedSha256 = createHash('sha256').update(validPayload).digest('hex');
+
+  const fakeCurl = join(dir, cliName('curl-fixture'));
+  await writeFile(
+    fakeCurl,
+    await cliFixture(`
+      const fs = require('node:fs');
+      const headerIdx = process.argv.indexOf('--dump-header');
+      const headerFile = headerIdx >= 0 ? process.argv[headerIdx + 1] : null;
+      const attempt = (fs.existsSync(${JSON.stringify(attemptFile)})
+        ? Number(fs.readFileSync(${JSON.stringify(attemptFile)}, 'utf8'))
+        : 0) + 1;
+      fs.writeFileSync(${JSON.stringify(attemptFile)}, String(attempt));
+      if (attempt === 1) {
+        if (headerFile) fs.writeFileSync(headerFile, 'HTTP/1.1 200 OK\\r\\nContent-Length: 100\\r\\n\\r\\n');
+        process.stdout.write('PARTIAL_JUNK', () => {
+          process.exitCode = 18;
+        });
+      } else {
+        const valid = Buffer.from(${JSON.stringify(validPayload.toString('base64'))}, 'base64');
+        if (headerFile) {
+          fs.writeFileSync(
+            headerFile,
+            'HTTP/1.1 302 Found\\r\\nLocation: https://example.test/final\\r\\n\\r\\n' +
+              'HTTP/1.1 200 OK\\r\\nContent-Length: ' + valid.length + '\\r\\n\\r\\n',
+          );
+        }
+        process.stdout.write(valid);
+      }
+    `),
+    { mode: 0o700 },
+  );
+
+  const progressEvents = [];
+  await fetchArchive(
+    'https://example.test/archive.tar.gz',
+    archive,
+    dir,
+    expectedSha256,
+    'sha256',
+    'hex',
+    {
+      curlCommand: fakeCurl,
+      retryDelayMs: 10,
+      onProgress: (receivedBytes, totalBytes) => {
+        progressEvents.push({ receivedBytes, totalBytes });
+      },
+    },
+  );
+
+  assert.equal(Number(await readFile(attemptFile, 'utf8')), 2);
+  assert.deepEqual(await readFile(archive), validPayload);
+  assert.ok(
+    progressEvents.some((e) => e.receivedBytes === 12 && e.totalBytes === 100),
+    `Expected first attempt partial progress, got: ${JSON.stringify(progressEvents)}`,
+  );
+  assert.ok(
+    progressEvents.some((e) => e.receivedBytes === 0 && e.totalBytes === undefined),
+    `Expected progress reset before retry, got: ${JSON.stringify(progressEvents)}`,
+  );
+  assert.deepEqual(progressEvents.at(-1), {
+    receivedBytes: validPayload.length,
+    totalBytes: validPayload.length,
+  });
 });

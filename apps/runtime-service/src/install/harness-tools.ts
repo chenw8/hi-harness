@@ -22,6 +22,7 @@ import {
   localFileRevision,
   prepareFilePath,
   readLocalConfigText,
+  removePrivateFile,
   updatePrivateTextFile,
   withPrivateTempDirectory,
   installPrivateDirectory,
@@ -299,6 +300,39 @@ function parseFinalContentLength(headers: string): number | undefined {
   return length;
 }
 
+function parseFinalHttpStatus(headers: string): number | undefined {
+  let status: number | undefined;
+  for (const match of headers.matchAll(/^HTTP\/[\d.]+\s+(\d{3})\b/gim)) {
+    status = Number(match[1]);
+  }
+  return status;
+}
+
+const RETRYABLE_CURL_CODES = new Set([6, 7, 18, 28, 35, 52, 55, 56, 92]);
+const RETRYABLE_HTTP_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
+
+async function isRetryableDownloadError(error: unknown, headerFile: string): Promise<boolean> {
+  if (error instanceof Error) {
+    if (
+      error.message === 'harness_install_cancelled' ||
+      error.message === 'harness_install_timed_out' ||
+      error.message === 'harness_install_download_too_large'
+    )
+      return false;
+  }
+  const code = Number((error as { code?: unknown })?.code);
+  if (RETRYABLE_CURL_CODES.has(code)) return true;
+  if (code === 22) {
+    const headers = await readLocalConfigText(headerFile, {
+      optional: true,
+      maxBytes: 32_768,
+    }).catch(() => undefined);
+    const status = headers ? parseFinalHttpStatus(headers) : undefined;
+    return status !== undefined && RETRYABLE_HTTP_STATUSES.has(status);
+  }
+  return false;
+}
+
 const curlDownload = [
   '--disable',
   '--fail',
@@ -311,78 +345,129 @@ const curlDownload = [
   '=https',
   '--connect-timeout',
   '15',
-  '--retry',
-  '2',
 ];
+
+interface DownloadSink {
+  write(chunk: Buffer): void | Promise<void>;
+  close?(): Promise<void>;
+  discard?(): Promise<void>;
+}
 
 async function downloadWithProgress(
   url: string,
   scratch: string,
-  onChunk: (chunk: Buffer) => void | Promise<void>,
+  openSink: () => Promise<DownloadSink>,
   options: {
     signal?: AbortSignal;
     stallTimeoutMs?: number;
     maxTimeoutMs?: number;
+    maxRetries?: number;
+    retryDelayMs?: number;
+    curlCommand?: string;
     onProgress?: (receivedBytes: number, totalBytes?: number) => void;
   } = {},
 ) {
-  const headerFile = join(scratch, 'download-' + Math.random().toString(36).slice(2) + '.headers');
+  const maxRetries = options.maxRetries ?? 2;
+  const retryDelayMs = options.retryDelayMs ?? 250;
   const maxSeconds = Math.max(1, Math.floor((options.maxTimeoutMs ?? 600_000) / 1_000));
-  let receivedBytes = 0;
-  let totalBytes: number | undefined;
-  let headerRead = false;
-  let lastEmit = 0;
-  await runInstallProcess(
-    systemTool('curl'),
-    [...curlDownload, '--dump-header', headerFile, '--max-time', String(maxSeconds), url],
-    {
-      env: installEnvironment(scratch),
-      ...(options.signal ? { signal: options.signal } : {}),
-      ...(options.stallTimeoutMs === undefined ? {} : { stallTimeoutMs: options.stallTimeoutMs }),
-      ...(options.maxTimeoutMs === undefined ? {} : { maxTimeoutMs: options.maxTimeoutMs }),
-      onStdout: async (chunk) => {
-        if (!headerRead) {
-          headerRead = true;
-          const headers = await readLocalConfigText(headerFile, {
-            optional: true,
-            maxBytes: 32_768,
-          }).catch(() => undefined);
-          if (headers) totalBytes = parseFinalContentLength(headers);
-        }
-        await onChunk(chunk);
-        receivedBytes += chunk.length;
-        const now = performance.now();
-        if (options.onProgress && now - lastEmit >= 150) {
-          options.onProgress(receivedBytes, totalBytes);
-          lastEmit = now;
-        }
-      },
-    },
-  );
-  options.onProgress?.(receivedBytes, totalBytes);
+  const curl = options.curlCommand ?? systemTool('curl');
+
+  for (let attempt = 0; ; attempt += 1) {
+    if (attempt > 0) options.onProgress?.(0, undefined);
+    const headerFile = join(
+      scratch,
+      'download-' + Math.random().toString(36).slice(2) + '.headers',
+    );
+    const sink = await openSink();
+    let receivedBytes = 0;
+    let totalBytes: number | undefined;
+    let headerRead = false;
+    let lastEmit = 0;
+    try {
+      await runInstallProcess(
+        curl,
+        [...curlDownload, '--dump-header', headerFile, '--max-time', String(maxSeconds), url],
+        {
+          env: installEnvironment(scratch),
+          ...(options.signal ? { signal: options.signal } : {}),
+          ...(options.stallTimeoutMs === undefined
+            ? {}
+            : { stallTimeoutMs: options.stallTimeoutMs }),
+          ...(options.maxTimeoutMs === undefined ? {} : { maxTimeoutMs: options.maxTimeoutMs }),
+          onStdout: async (chunk) => {
+            if (!headerRead) {
+              headerRead = true;
+              const headers = await readLocalConfigText(headerFile, {
+                optional: true,
+                maxBytes: 32_768,
+              }).catch(() => undefined);
+              if (headers) totalBytes = parseFinalContentLength(headers);
+            }
+            await sink.write(chunk);
+            receivedBytes += chunk.length;
+            const now = performance.now();
+            if (options.onProgress && now - lastEmit >= 150) {
+              options.onProgress(receivedBytes, totalBytes);
+              lastEmit = now;
+            }
+          },
+        },
+      );
+      await sink.close?.();
+      await removePrivateFile(headerFile).catch(() => {});
+      options.onProgress?.(receivedBytes, totalBytes);
+      return;
+    } catch (error) {
+      await sink.close?.().catch(() => {});
+      await sink.discard?.().catch(() => {});
+      const retryable =
+        attempt < maxRetries &&
+        !options.signal?.aborted &&
+        (await isRetryableDownloadError(error, headerFile));
+      await removePrivateFile(headerFile).catch(() => {});
+      if (!retryable) throw error;
+      try {
+        await delay(retryDelayMs * (attempt + 1), undefined, {
+          ...(options.signal ? { signal: options.signal } : {}),
+        });
+      } catch {
+        throw new Error('harness_install_cancelled');
+      }
+    }
+  }
 }
 
-async function fetchArchive(
+export async function fetchArchive(
   url: string,
   archive: string,
   scratch: string,
   hash: string,
   algorithm: 'sha256' | 'sha512',
   encoding: 'hex' | 'base64' = algorithm === 'sha256' ? 'hex' : 'base64',
-  context: InstallRunContext = {},
+  context: InstallRunContext & { curlCommand?: string; retryDelayMs?: number } = {},
 ) {
   context.onStage?.('downloading');
-  const file = await createPrivateFile(archive);
-  try {
-    await downloadWithProgress(url, scratch, (chunk) => file.writeFile(chunk), {
+  await downloadWithProgress(
+    url,
+    scratch,
+    async () => {
+      await removePrivateFile(archive);
+      const file = await createPrivateFile(archive);
+      return {
+        write: (chunk) => file.writeFile(chunk),
+        close: () => file.close(),
+        discard: () => removePrivateFile(archive),
+      };
+    },
+    {
       ...(context.signal ? { signal: context.signal } : {}),
       ...(context.stallTimeoutMs === undefined ? {} : { stallTimeoutMs: context.stallTimeoutMs }),
+      ...(context.curlCommand ? { curlCommand: context.curlCommand } : {}),
+      ...(context.retryDelayMs === undefined ? {} : { retryDelayMs: context.retryDelayMs }),
       maxTimeoutMs: 600_000,
       ...(context.onProgress ? { onProgress: context.onProgress } : {}),
-    });
-  } finally {
-    await file.close();
-  }
+    },
+  );
   if ((await hashLocalFile(archive, algorithm, encoding)) !== hash)
     throw new Error('harness_install_integrity');
 }
@@ -390,15 +475,21 @@ async function fetchArchive(
 const bootstrapNpm = createNpmBootstrap(
   'BBZoU926FCypj4b7V7ElinxsWcy4Kss88UG3ejFYmKyq7Uc5XnT34Me2nEhgCOaL5qY4HvGu5aI92C4OYd7NaA==',
   async (scratch, options) => {
-    const chunks: Buffer[] = [];
+    let chunks: Buffer[] = [];
     let size = 0;
     await downloadWithProgress(
       'https://registry.npmjs.org/npm/-/npm-11.9.0.tgz',
       scratch,
-      (chunk) => {
-        size += chunk.length;
-        if (size > 8 * 1024 * 1024) throw new Error('harness_install_download_too_large');
-        chunks.push(chunk);
+      async () => {
+        chunks = [];
+        size = 0;
+        return {
+          write: (chunk) => {
+            size += chunk.length;
+            if (size > 8 * 1024 * 1024) throw new Error('harness_install_download_too_large');
+            chunks.push(chunk);
+          },
+        };
       },
       {
         ...(options?.signal ? { signal: options.signal } : {}),
