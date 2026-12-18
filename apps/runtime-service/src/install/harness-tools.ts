@@ -181,18 +181,17 @@ function terminateProcessTree(child: ChildProcess) {
     return;
   }
   if (child.pid) {
+    const pid = child.pid;
     try {
-      process.kill(-child.pid, 'SIGTERM');
+      process.kill(-pid, 'SIGTERM');
     } catch {
       child.kill('SIGTERM');
     }
     const force = setTimeout(() => {
-      if (child.exitCode === null && child.signalCode === null && child.pid) {
-        try {
-          process.kill(-child.pid, 'SIGKILL');
-        } catch {
-          child.kill('SIGKILL');
-        }
+      try {
+        process.kill(-pid, 'SIGKILL');
+      } catch {
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
       }
     }, 1_000);
     force.unref();
@@ -292,12 +291,15 @@ async function runInstallProcess(
 }
 
 function parseFinalContentLength(headers: string): number | undefined {
-  let length: number | undefined;
-  for (const match of headers.matchAll(/^content-length:\s*(\d+)\s*$/gim)) {
-    const value = Number(match[1]);
-    if (Number.isSafeInteger(value) && value > 0) length = value;
-  }
-  return length;
+  const finalBlock = headers
+    .split(/\r?\n\r?\n/)
+    .map((block) => block.trim())
+    .filter((block) => /^HTTP\/[\d.]+\s+\d{3}\b/i.test(block))
+    .at(-1);
+  if (!finalBlock) return undefined;
+  const match = /^content-length:\s*(\d+)\s*$/im.exec(finalBlock);
+  const value = match ? Number(match[1]) : NaN;
+  return Number.isSafeInteger(value) && value > 0 ? value : undefined;
 }
 
 function parseFinalHttpStatus(headers: string): number | undefined {
@@ -865,6 +867,7 @@ export function createHarnessInstallations(
     darwinLoginPathDirs?: () => Promise<string[]>;
     installStallTimeoutMs?: number;
     bootstrapNpm?: (scratch: string, options?: NpmBootstrapOptions) => Promise<string>;
+    curlCommand?: string;
   } = {},
 ) {
   const now = options.now ?? Date.now;
@@ -1299,11 +1302,24 @@ export function createHarnessInstallations(
           updateStage(job, progress.phase === 'checking' ? 'downloading' : 'installing');
         }
       };
-      const command = await distributionCodex(directory, resources, onCodexProgress);
+      const command = await distributionCodex(
+        directory,
+        resources,
+        onCodexProgress,
+        signal,
+        options.curlCommand,
+      );
       checkAborted();
       if (!command) {
         if (!supported) throw new Error('harness_install_unsupported');
-        await selectCodexRelease(directory, null, onCodexProgress);
+        await selectCodexRelease(
+          directory,
+          null,
+          onCodexProgress,
+          undefined,
+          signal,
+          options.curlCommand,
+        );
       }
     } else {
       await installPrivateDirectory(root(kind), async (stage, scratch) => {
@@ -1364,7 +1380,7 @@ export function createHarnessInstallations(
         (error) => {
           const message = error instanceof Error ? error.message : String(error);
           const state =
-            job.cancelRequested || message === 'harness_install_cancelled'
+            message === 'harness_install_cancelled'
               ? 'cancelled'
               : message === 'harness_install_timed_out'
                 ? 'timed_out'

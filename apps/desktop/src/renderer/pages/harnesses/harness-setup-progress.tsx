@@ -61,7 +61,8 @@ export async function cancelHarnessSetup(kind: LocalHarness) {
   if (!request) return;
   activeCancels.set(kind, request);
   try {
-    await request;
+    const result = await request;
+    if (result?.state === 'idle') patchActive(kind, identity, { cancelling: false });
   } catch {
     patchActive(kind, identity, { cancelling: false });
   } finally {
@@ -118,7 +119,9 @@ export async function setupHarness(kind: LocalHarness, installed: boolean) {
         stopped = true;
         clearInterval(timer);
         const terminal =
-          (await client.harnessInstallProgress?.(kind).catch(() => undefined)) ?? latest;
+          desktopIdentity() === identity
+            ? ((await client.harnessInstallProgress?.(kind).catch(() => undefined)) ?? latest)
+            : undefined;
         if (terminal?.state === 'cancelled')
           throw new Error('harness_install_cancelled', { cause });
         if (terminal?.state === 'timed_out')

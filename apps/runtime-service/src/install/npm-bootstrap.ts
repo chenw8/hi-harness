@@ -1,4 +1,4 @@
-import { createPrivateFile } from '@hi-harness/fs';
+import { createPrivateFile, withPrivateTempDirectory } from '@hi-harness/fs';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
@@ -42,17 +42,19 @@ export function createNpmBootstrap(
   let controller: AbortController | undefined;
   let waiters = 0;
   const listeners = new Set<(receivedBytes: number, totalBytes?: number) => void>();
-  async function verifiedArchive(scratch: string, signal: AbortSignal) {
+  async function verifiedArchive(signal: AbortSignal) {
     const onProgress = (receivedBytes: number, totalBytes?: number) => {
       for (const listener of listeners) listener(receivedBytes, totalBytes);
     };
-    const bytes = await download(scratch, { signal, onProgress }).catch(async (error) => {
-      if (signal.aborted) throw error;
-      // curl --retry covers transient HTTP errors but misses TLS and connection resets.
-      if (![35, 52, 55, 56].includes(Number((error as { code?: unknown })?.code))) throw error;
-      await delay(250, undefined, { signal });
-      return download(scratch, { signal, onProgress });
-    });
+    const bytes = await withPrivateTempDirectory((downloadScratch) =>
+      download(downloadScratch, { signal, onProgress }).catch(async (error) => {
+        if (signal.aborted) throw error;
+        // curl --retry covers transient HTTP errors but misses TLS and connection resets.
+        if (![35, 52, 55, 56].includes(Number((error as { code?: unknown })?.code))) throw error;
+        await delay(250, undefined, { signal });
+        return download(downloadScratch, { signal, onProgress });
+      }),
+    );
     if (createHash('sha512').update(bytes).digest('base64') !== sha512)
       throw new Error('harness_install_integrity');
     return bytes;
@@ -62,7 +64,7 @@ export function createNpmBootstrap(
     if (!archive) {
       const current = new AbortController();
       controller = current;
-      archive = verifiedArchive(scratch, current.signal).then(
+      archive = verifiedArchive(current.signal).then(
         (bytes) => {
           if (controller === current) controller = undefined;
           return bytes;
@@ -78,16 +80,19 @@ export function createNpmBootstrap(
     }
     if (options.onProgress) listeners.add(options.onProgress);
     waiters += 1;
+    const currentArchive = archive;
     let bytes: Buffer;
     try {
-      bytes = await awaitWithAbort(archive, options.signal);
+      bytes = await awaitWithAbort(currentArchive, options.signal);
     } finally {
       if (options.onProgress) listeners.delete(options.onProgress);
       waiters -= 1;
       if (waiters === 0 && options.signal?.aborted && controller) {
+        const aborted = currentArchive;
         controller.abort();
         archive = undefined;
         controller = undefined;
+        await aborted.catch(() => {});
       }
     }
     if (options.signal?.aborted) throw new Error('harness_install_cancelled');
@@ -98,12 +103,17 @@ export function createNpmBootstrap(
     } finally {
       await file.close();
     }
-    await exec(systemTool('tar'), ['-xf', filename, '-C', scratch], {
-      env: installEnvironment(scratch),
-      timeout: 120_000,
-      windowsHide: true,
-      ...(options.signal ? { signal: options.signal } : {}),
-    });
+    try {
+      await exec(systemTool('tar'), ['-xf', filename, '-C', scratch], {
+        env: installEnvironment(scratch),
+        timeout: 120_000,
+        windowsHide: true,
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+    } catch (error) {
+      if (options.signal?.aborted) throw new Error('harness_install_cancelled');
+      throw error;
+    }
     return join(scratch, 'package/bin/npm-cli.js');
   };
 }

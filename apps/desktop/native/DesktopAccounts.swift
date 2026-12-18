@@ -185,7 +185,8 @@ func allowedAuthorizationURL(_ url: URL) -> Bool {
         } else if dshInstall {
             request.timeoutInterval = 50 * 60
         } else if path.hasPrefix("/v1/harness-installations/") {
-            request.timeoutInterval = (!post || path.hasSuffix("/install/cancel")) ? 60 : 1200
+            let installControl = (!post && path.hasSuffix("/install")) || (post && path.hasSuffix("/install/cancel"))
+            request.timeoutInterval = installControl ? 60 : 1200
         } else {
             request.timeoutInterval = 120
         }

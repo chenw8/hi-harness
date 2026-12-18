@@ -22,7 +22,11 @@ import {
   saveGeminiApiKey,
   geminiLaunch,
 } from '../../apps/runtime-service/dist/install/gemini-setup.js';
-import { provisionBundledCodex } from '../../apps/runtime-service/dist/install/codex.js';
+import {
+  distributionCodex,
+  provisionBundledCodex,
+  selectCodexRelease,
+} from '../../apps/runtime-service/dist/install/codex.js';
 import { piCli } from '../fixtures/pi-cli.mjs';
 import { cliFixture, cliName } from '../support/cli-fixture.mjs';
 import { codexTarget, writeCodexBinaries } from '../support/codex-package.mjs';
@@ -1148,7 +1152,7 @@ test('stalled npm install times out, terminates subprocess, cleans staged files,
     dir,
     {},
     {
-      installStallTimeoutMs: 250,
+      installStallTimeoutMs: 600,
       bootstrapNpm: async () => {
         attempts += 1;
         return attempts === 1 ? hangNpm : succeedNpm;
@@ -1157,8 +1161,9 @@ test('stalled npm install times out, terminates subprocess, cleans staged files,
   );
 
   const firstAttempt = manager.install('dsh');
+  const expectedRejection = assert.rejects(firstAttempt, /harness_install_timed_out/);
   const pid = await waitForPidFile(pidFile);
-  await assert.rejects(firstAttempt, /harness_install_timed_out/);
+  await expectedRejection;
   assert.equal(isPidAlive(pid), false);
   const leftovers = (await readdir(join(dir, 'harnesses/tools'))).filter((name) =>
     name.startsWith('.download-'),
@@ -1245,4 +1250,115 @@ test('fetchArchive retries with a fresh file and reset progress after a partial 
     receivedBytes: validPayload.length,
     totalBytes: validPayload.length,
   });
+});
+
+test('cancelling an in-flight Codex transfer stops curl, cleans staged files, and installs nothing', async (t) => {
+  const dir = await temporary(t);
+  const resources = join(dir, 'resources');
+  await mkdir(resources, { recursive: true });
+  const downloadUrl = 'https://example.test/codex-0.99.0.tar.gz';
+  const sha256 = '0'.repeat(64);
+  await writeFile(
+    join(resources, 'codex-distribution.json'),
+    JSON.stringify({
+      distribution: 'hi-harness',
+      mode: 'download',
+      version: '0.99.0',
+      target: codexTarget,
+      downloadURL: downloadUrl,
+      sha256,
+    }),
+  );
+
+  const pidFile = join(dir, 'codex-curl.pid');
+  const fakeCurl = join(dir, cliName('codex-curl-fixture'));
+  await writeFile(
+    fakeCurl,
+    await cliFixture(`
+      const fs = require('node:fs');
+      fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+      process.stdout.write(Buffer.alloc(128, 65));
+      setInterval(() => {}, 10000);
+    `),
+    { mode: 0o700 },
+  );
+
+  const codexRoot = join(dir, 'codex-cli', process.platform === 'darwin' ? codexTarget : '');
+
+  // 1. Cancel during distributionCodex download: stops curl, cleans staged dir, does not fall back.
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const href = String(url);
+    if (href === downloadUrl && init?.method === 'HEAD') {
+      return new Response(null, { status: 200, headers: { 'content-length': '1000000' } });
+    }
+    throw new Error('Unexpected fetch during distributionCodex cancel: ' + href);
+  });
+
+  const distAbort = new AbortController();
+  const distTask = distributionCodex(dir, resources, undefined, distAbort.signal, fakeCurl);
+  const distPid = await waitForPidFile(pidFile);
+  distAbort.abort();
+  await assert.rejects(distTask, /harness_install_cancelled/);
+  assert.equal(isPidAlive(distPid), false);
+  assert.deepEqual(await readdir(codexRoot), []);
+
+  // 2. Cancel during selectCodexRelease transfer: stops curl, cleans staged dir, installs nothing.
+  await rm(pidFile, { force: true });
+  const openaiAssetUrl = `https://releases.openai.com/codex/releases/0.99.0/codex-package-${codexTarget}.tar.gz`;
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const href = String(url);
+    if (href.includes('releases.openai.com/codex/channels/latest')) {
+      return Response.json({
+        tag_name: 'rust-v0.99.0',
+        assets: [
+          {
+            name: `codex-package-${codexTarget}.tar.gz`,
+            browser_download_url: openaiAssetUrl,
+            digest: `sha256:${sha256}`,
+            size: 1_000_000,
+          },
+        ],
+      });
+    }
+    if (init?.method === 'HEAD') {
+      return new Response(null, { status: 200, headers: { 'content-length': '1000000' } });
+    }
+    throw new Error('Unexpected fetch during selectCodexRelease cancel: ' + href);
+  });
+
+  const selectAbort = new AbortController();
+  const selectTask = selectCodexRelease(
+    dir,
+    null,
+    undefined,
+    undefined,
+    selectAbort.signal,
+    fakeCurl,
+  );
+  const selectPid = await waitForPidFile(pidFile);
+  selectAbort.abort();
+  await assert.rejects(selectTask, /harness_install_cancelled/);
+  assert.equal(isPidAlive(selectPid), false);
+  assert.deepEqual(await readdir(codexRoot), []);
+
+  // 3. Verify manager.cancelInstall('codex') propagates abort end-to-end when no host Codex exists.
+  usePath(t, '');
+  const manager = createHarnessInstallations(dir, resources, {}, { curlCommand: fakeCurl });
+  if (!(await manager.discover('codex'))) {
+    await rm(pidFile, { force: true });
+    t.mock.method(globalThis, 'fetch', async (url, init) => {
+      if (String(url) === downloadUrl && init?.method === 'HEAD') {
+        return new Response(null, { status: 200, headers: { 'content-length': '1000000' } });
+      }
+      throw new Error('Unexpected fetch during manager codex cancel: ' + String(url));
+    });
+    const installTask = manager.install('codex');
+    const mgrPid = await waitForPidFile(pidFile);
+    const cancelled = await manager.cancelInstall('codex');
+    assert.equal(cancelled.kind, 'codex');
+    assert.equal(cancelled.state, 'cancelled');
+    await assert.rejects(installTask, /harness_install_cancelled/);
+    assert.equal(isPidAlive(mgrPid), false);
+    assert.deepEqual(await readdir(codexRoot), []);
+  }
 });
